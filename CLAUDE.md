@@ -4,6 +4,8 @@ commit and push changes as you are doing them
 
 Telegram poll auto-voter userbot (Telethon). Monitors a specific chat/topic for polls from a specific author and votes for the first option. Sends a scheduled reminder to Saved Messages after voting.
 
+Polls drop Tuesdays 16:00 Prague time. From 15:55 to 16:10 the bot forces a fresh connection and pings every 10s (reconnecting on a failed ping) so the poll arrives on a live socket. Schedule constants are `WARMUP_*` in `bot.py`.
+
 ## Stack
 
 - Python 3.12, Telethon

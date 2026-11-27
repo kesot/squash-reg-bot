@@ -1,11 +1,13 @@
 import os
 import asyncio
 import logging
-from datetime import timedelta, datetime, timezone
+from datetime import timedelta, datetime, timezone, time
+from zoneinfo import ZoneInfo
 from logging.handlers import RotatingFileHandler
 
 from telethon import TelegramClient, events
 from telethon.tl.functions.messages import SendVoteRequest
+from telethon.tl.functions.updates import GetStateRequest
 
 LOG_DIR = "/app/logs"
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -40,7 +42,20 @@ POLL_AUTHOR_IDS = (
 
 SESSION_PATH = "/app/data/bot"
 
+# Polls drop Tuesdays at 16:00 Prague time. Around then, start from a fresh
+# connection and ping often so a dead socket is caught in seconds rather than
+# waiting for Telethon's 60s keepalive.
+WARMUP_TZ = ZoneInfo("Europe/Prague")
+WARMUP_WEEKDAY = 1  # Tuesday
+WARMUP_START = time(15, 55)
+WARMUP_END = time(16, 10)
+WARMUP_PING_INTERVAL = 10
+WARMUP_PING_TIMEOUT = 5
+
 client = TelegramClient(SESSION_PATH, API_ID, API_HASH)
+
+# Held while we deliberately reconnect, so main() doesn't treat it as fatal.
+reconnect_lock = asyncio.Lock()
 
 
 @client.on(events.NewMessage(chats=CHAT_ID))
@@ -113,6 +128,69 @@ async def schedule_reminder(question):
         log.exception("Failed to schedule reminder")
 
 
+def next_warmup_window(now):
+    for days in range(8):
+        day = (now + timedelta(days=days)).date()
+        if day.weekday() != WARMUP_WEEKDAY:
+            continue
+        start = datetime.combine(day, WARMUP_START, WARMUP_TZ)
+        end = datetime.combine(day, WARMUP_END, WARMUP_TZ)
+        if end > now:
+            return start, end
+
+
+async def reconnect():
+    async with reconnect_lock:
+        # Same low-level reconnect Telethon uses when switching DCs; the
+        # public disconnect() would also close the session and stop handlers.
+        await client._disconnect()
+        await client.connect()
+        # Tell Telegram we want updates on the new connection.
+        await client(GetStateRequest())
+
+
+async def ping():
+    t0 = datetime.now(timezone.utc)
+    await asyncio.wait_for(client(GetStateRequest()), WARMUP_PING_TIMEOUT)
+    return (datetime.now(timezone.utc) - t0).total_seconds() * 1000
+
+
+async def warmup_window(end):
+    log.info("Warm-up: forcing a fresh connection until %s", end.strftime("%H:%M"))
+    t0 = datetime.now(timezone.utc)
+    await reconnect()
+    log.info("Warm-up: reconnected in %.0fms",
+             (datetime.now(timezone.utc) - t0).total_seconds() * 1000)
+
+    pings, worst = 0, 0.0
+    while datetime.now(WARMUP_TZ) < end:
+        await asyncio.sleep(WARMUP_PING_INTERVAL)
+        try:
+            rtt = await ping()
+            pings += 1
+            worst = max(worst, rtt)
+            log.debug("Warm-up ping %.0fms", rtt)
+        except Exception:
+            log.warning("Warm-up ping failed, reconnecting", exc_info=True)
+            await reconnect()
+    log.info("Warm-up done: %d pings, worst %.0fms", pings, worst)
+
+
+async def warmup_loop():
+    while True:
+        try:
+            start, end = next_warmup_window(datetime.now(WARMUP_TZ))
+            log.info("Next warm-up at %s", start.isoformat())
+            # Sleep in short steps against the wall clock so host sleep or
+            # clock drift can't make us overshoot the window.
+            while (left := (start - datetime.now(WARMUP_TZ)).total_seconds()) > 0:
+                await asyncio.sleep(min(left, 60))
+            await warmup_window(end)
+        except Exception:
+            log.exception("Warm-up failed")
+            await asyncio.sleep(60)
+
+
 async def main():
     log.debug("Starting client...")
     await client.start()
@@ -121,7 +199,24 @@ async def main():
     topic_info = f", topics {TOPIC_IDS}" if TOPIC_IDS else ""
     log.info("Listening for polls in chat %d%s", CHAT_ID, topic_info)
     log.debug("Config: API_ID=%s, CHAT_ID=%s, TOPIC_IDS=%s, POLL_AUTHOR_IDS=%s", API_ID, CHAT_ID, TOPIC_IDS, POLL_AUTHOR_IDS)
-    await client.run_until_disconnected()
+    await client(GetStateRequest())
+    asyncio.create_task(warmup_loop())
+
+    # Not run_until_disconnected(): it fully disconnects on any disconnect,
+    # including our deliberate warm-up reconnects.
+    while True:
+        try:
+            await client.disconnected
+        except Exception:
+            log.exception("Connection lost")
+        if not reconnect_lock.locked():
+            break
+        async with reconnect_lock:
+            pass
+
+    # Exit so Docker's restart policy brings us back with a clean client.
+    log.warning("Disconnected, exiting")
+    await client.disconnect()
 
 
 client.loop.run_until_complete(main())
